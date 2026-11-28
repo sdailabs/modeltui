@@ -8,8 +8,8 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 import model_tui
 
@@ -28,7 +28,7 @@ class ModelTuiTests(unittest.TestCase):
         self.cc_cache = self.tmp_dir / "cc-cooldown.json"
         self.cc_projects = self.tmp_dir / "claude-projects"
         self.cc_projects.mkdir()
-        self._env_patch = mock.patch.dict(
+        self._env_patch = unittest.mock.patch.dict(
             os.environ,
             {
                 "MODEL_TUI_CONFIG": str(self.cfg_path),
@@ -58,7 +58,7 @@ class ModelTuiTests(unittest.TestCase):
             "five_hour": {"utilization": 25, "resets_at": "2026-11-27T15:00:00Z"},
             "seven_day": {"utilization": 40, "resets_at": "2026-12-01T00:00:00Z"},
         }
-        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_JSON": json.dumps(usage)}):
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_USAGE_JSON": json.dumps(usage)}):
             rc, out, _ = self._run_cli(["--model", "opus-high", "--check"])
         self.assertEqual(rc, 0)
         data = json.loads(out)
@@ -342,7 +342,7 @@ class ModelTuiTests(unittest.TestCase):
             )
             fake_claude.chmod(0o755)
 
-            with mock.patch.dict(os.environ, {"CLAUDE_CREDENTIALS_PATH": str(creds), "CLAUDE_USAGE_JSON": ""}):
+            with unittest.mock.patch.dict(os.environ, {"CLAUDE_CREDENTIALS_PATH": str(creds), "CLAUDE_USAGE_JSON": ""}):
                 # Case 1: Proactively refreshes when expiresAt is in the past
                 creds.write_text(
                     json.dumps({"claudeAiOauth": {"accessToken": "stale-tok", "expiresAt": 1000}}),
@@ -381,7 +381,7 @@ class ModelTuiTests(unittest.TestCase):
                 # Case 3: Persistent 401 after refresh does not loop (at most 1 refresh attempt)
                 state["auth_headers"] = []
                 refresh_log.unlink()
-                with mock.patch.dict(os.environ, {"TEST_NEW_TOK": "still-bad-tok"}):
+                with unittest.mock.patch.dict(os.environ, {"TEST_NEW_TOK": "still-bad-tok"}):
                     creds.write_text(
                         json.dumps({"claudeAiOauth": {"accessToken": "bad-tok", "expiresAt": int((time.time() + 7200) * 1000)}}),
                         encoding="utf-8",
@@ -408,13 +408,13 @@ class ModelTuiTests(unittest.TestCase):
         seen_refresh_timeouts: list[float] = []
         seen_http_timeouts: list[float] = []
 
-        def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+        def fake_run(cmd: list[str], **kwargs: object) -> unittest.mock.Mock:
             seen_refresh_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
             creds.write_text(
                 json.dumps({"claudeAiOauth": {"accessToken": "fresh-tok", "expiresAt": 9_999_999_999_000}}),
                 encoding="utf-8",
             )
-            return mock.Mock(returncode=0)
+            return unittest.mock.Mock(returncode=0)
 
         class _FakeResp:
             def __enter__(self) -> _FakeResp:
@@ -436,9 +436,9 @@ class ModelTuiTests(unittest.TestCase):
             return _FakeResp()
 
         with (
-            mock.patch.dict(os.environ, {"CLAUDE_CREDENTIALS_PATH": str(creds), "CLAUDE_USAGE_JSON": ""}),
-            mock.patch.object(model_tui.subprocess, "run", side_effect=fake_run),
-            mock.patch.object(model_tui.urllib.request, "urlopen", side_effect=fake_urlopen),
+            unittest.mock.patch.dict(os.environ, {"CLAUDE_CREDENTIALS_PATH": str(creds), "CLAUDE_USAGE_JSON": ""}),
+            unittest.mock.patch.object(model_tui.subprocess, "run", side_effect=fake_run),
+            unittest.mock.patch.object(model_tui.urllib.request, "urlopen", side_effect=fake_urlopen),
         ):
             res = model_tui.probe_channel(
                 {"backend": "claude", "cmd": ["claude"]},
@@ -463,7 +463,7 @@ class ModelTuiTests(unittest.TestCase):
             "five_hour": {"utilization": 25, "resets_at": "2026-11-27T15:00:00Z"},
             "seven_day": {"utilization": 40, "resets_at": "2026-12-01T00:00:00Z"},
         }
-        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_JSON": json.dumps(usage)}):
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_USAGE_JSON": json.dumps(usage)}):
             rc_ok, out_ok, _ = self._run_cli(["--model", "opus", "--check"])
         self.assertEqual(rc_ok, 0)
         self.assertNotIn("cc_probe_failed", json.loads(out_ok))
