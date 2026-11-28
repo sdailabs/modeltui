@@ -33,6 +33,8 @@ CC_SCAN_LOOKBACK_SEC = 15 * 60
 CC_FALLBACK_COOLDOWN_SEC = 15 * 60
 CC_USAGE_URL_DEFAULT = "https://api.anthropic.com/api/oauth/usage"
 CC_USAGE_TIMEOUT_SEC = 5.0
+CC_TOKEN_REFRESH_MARGIN_SEC = 60.0
+CC_AUTH_REFRESH_TIMEOUT_SEC = 8.0
 RESET_TIE_TOLERANCE_SEC = 60.0
 EARLIER_RESET_MIN_REMAINING = 0.10
 
@@ -561,11 +563,50 @@ def parse_cc_usage(payload: Any, min_remaining: float = 0.01) -> dict[str, Any] 
     }
 
 
+def _read_cc_oauth_credentials(creds_path: Path) -> tuple[str, float | None]:
+    """Read (access_token, expires_at_sec) from Claude Code credentials JSON."""
+    if not creds_path.is_file():
+        return "", None
+    try:
+        creds = json.loads(creds_path.read_text(encoding="utf-8"))
+        oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
+        if not isinstance(oauth, dict):
+            return "", None
+        tok = str(oauth.get("accessToken") or "").strip()
+        raw_exp = oauth.get("expiresAt")
+        exp_sec: float | None = None
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and math.isfinite(raw_exp) and raw_exp > 0:
+            exp_sec = float(raw_exp) / 1000.0 if raw_exp > 1e12 else float(raw_exp)
+        return tok, exp_sec
+    except (OSError, ValueError):
+        return "", None
+
+
+def _refresh_cc_oauth_token(claude_bin: str, timeout_sec: float) -> bool:
+    """Delegate OAuth token refresh to `claude auth status` (0 LLM tokens, official rotation)."""
+    if not claude_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [claude_bin, "auth", "status"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def probe_cc_usage(
     *,
     min_remaining: float = 0.01,
     timeout_sec: float = CC_USAGE_TIMEOUT_SEC,
+    refresh_timeout_sec: float | None = None,
     usage_url: str = CC_USAGE_URL_DEFAULT,
+    claude_bin: str = "claude",
+    now_ts: float | None = None,
 ) -> dict[str, Any] | None:
     """Zero-token probe of Claude Code OAuth usage (supports CLAUDE_USAGE_JSON override)."""
     raw_override = os.environ.get("CLAUDE_USAGE_JSON", "").strip()
@@ -579,28 +620,52 @@ def probe_cc_usage(
     creds_path = _default_cc_credentials_path()
     if not creds_path.is_file():
         return None
-    try:
-        creds = json.loads(creds_path.read_text(encoding="utf-8"))
-        oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
-        tok = str(oauth.get("accessToken") or "").strip() if isinstance(oauth, dict) else ""
-    except (OSError, ValueError):
-        return None
+    now = time.time() if now_ts is None else now_ts
+    http_timeout = min(max(float(timeout_sec), 0.1), CC_USAGE_TIMEOUT_SEC)
+    raw_refresh = timeout_sec if refresh_timeout_sec is None else refresh_timeout_sec
+    refresh_timeout = min(max(float(raw_refresh), 1.0), CC_AUTH_REFRESH_TIMEOUT_SEC)
+    refreshed = False
+
+    tok, exp_sec = _read_cc_oauth_credentials(creds_path)
+    if (not tok or (exp_sec is not None and exp_sec <= now + CC_TOKEN_REFRESH_MARGIN_SEC)) and claude_bin:
+        refreshed = True
+        if _refresh_cc_oauth_token(claude_bin, timeout_sec=refresh_timeout):
+            tok, exp_sec = _read_cc_oauth_credentials(creds_path)
     if not tok:
         return None
 
-    req = urllib.request.Request(
-        usage_url,
-        headers={
-            "Authorization": f"Bearer {tok}",
-            "anthropic-beta": "oauth-2025-04-20",
-            "Accept": "application/json",
-            "User-Agent": f"model-tui/{__version__}",
-        },
-        method="GET",
-    )
+    def _fetch(bearer: str) -> dict[str, Any]:
+        req = urllib.request.Request(
+            usage_url,
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": f"model-tui/{__version__}",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = _fetch(tok)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401 and not refreshed and claude_bin:
+            refreshed = True
+            if _refresh_cc_oauth_token(claude_bin, timeout_sec=refresh_timeout):
+                tok, _ = _read_cc_oauth_credentials(creds_path)
+                if tok:
+                    try:
+                        payload = _fetch(tok)
+                    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+                        return None
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
     except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
         return None
     return parse_cc_usage(payload, min_remaining=min_remaining)
@@ -665,6 +730,7 @@ def probe_channel(
     min_remaining: float = 0.01,
     timeout_sec: int = 10,
     cc_cooldown: tuple[float, str, str] | None = None,
+    claude_bin: str = "claude",
 ) -> dict[str, Any]:
     """Run a 0-token quota probe for a single channel."""
     backend = channel["backend"]
@@ -739,6 +805,8 @@ def probe_channel(
         cc_details = probe_cc_usage(
             min_remaining=min_remaining,
             timeout_sec=min(float(timeout_sec), CC_USAGE_TIMEOUT_SEC),
+            refresh_timeout_sec=min(float(timeout_sec), CC_AUTH_REFRESH_TIMEOUT_SEC),
+            claude_bin=claude_bin,
         )
         if cc_details is None:
             return {
@@ -828,6 +896,15 @@ def pick_best_channel(
     return candidates[0], "default_order"
 
 
+def _has_cc_probe_failure(channels: list[dict[str, Any]], channels_map: dict[str, Any]) -> bool:
+    for ch in channels:
+        if ch.get("backend") == "claude" or ch.get("probe") == "claude":
+            det = channels_map.get(ch["backend"])
+            if isinstance(det, dict) and det.get("probe_status") == "no_usage_data":
+                return True
+    return False
+
+
 def select_backend_details(
     *,
     effort: str = "medium",
@@ -863,11 +940,12 @@ def select_backend_details(
             min_remaining=min_remaining,
             timeout_sec=timeout_sec,
             cc_cooldown=cc_cooldown,
+            claude_bin=claude_bin,
         )
         reason = "forced_provider" if forced_provider else "single_channel"
         if not probe_res["available"]:
             reason = f"{backend_name}_{probe_res['probe_status']}"
-        return {
+        result: dict[str, Any] = {
             "model": canonical,
             "effort": eff,
             "backend": backend_name,
@@ -879,6 +957,9 @@ def select_backend_details(
             "channels": {backend_name: probe_res},
             "route_cached": False,
         }
+        if _has_cc_probe_failure(channels, result["channels"]):
+            result["cc_probe_failed"] = True
+        return result
 
     rpath = _default_route_cache_path(canonical) if route_cache_path is None else route_cache_path
     if use_cache:
@@ -890,7 +971,8 @@ def select_backend_details(
         )
         if rcached is not None:
             backend = str(rcached["backend"])
-            return {
+            cached_channels = rcached.get("channels") or {}
+            result = {
                 "model": canonical,
                 "effort": eff,
                 "backend": backend,
@@ -899,9 +981,12 @@ def select_backend_details(
                 "remaining": rcached.get("remaining"),
                 "reset_time": rcached.get("reset_time"),
                 "reason": str(rcached.get("reason") or "cached"),
-                "channels": rcached.get("channels") or {},
+                "channels": cached_channels,
                 "route_cached": True,
             }
+            if bool(rcached.get("cc_probe_failed")) or _has_cc_probe_failure(channels, cached_channels):
+                result["cc_probe_failed"] = True
+            return result
 
     if cache_only:
         return {
@@ -926,6 +1011,7 @@ def select_backend_details(
                 min_remaining=min_remaining,
                 timeout_sec=timeout_sec,
                 cc_cooldown=cc_cooldown,
+                claude_bin=claude_bin,
             )
             for ch in channels
         ]
@@ -946,6 +1032,8 @@ def select_backend_details(
         "channels": channels_map,
         "route_cached": False,
     }
+    if _has_cc_probe_failure(channels, channels_map):
+        result["cc_probe_failed"] = True
     if use_cache and result["available"]:
         _write_route_cache(rpath, now, result)
     elif use_cache:
