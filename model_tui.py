@@ -264,7 +264,8 @@ def _clear_file(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        pass
+        # Best-effort cache cleanup; ignore race or permission errors.
+        return
 
 
 def _read_route_cache(
@@ -651,13 +652,17 @@ def probe_cc_usage(
     try:
         payload = _fetch(tok)
     except urllib.error.HTTPError as exc:
-        if exc.code == 401 and not refreshed and claude_bin:
-            refreshed = True
+        status_code = exc.code
+        exc.close()
+        if status_code == 401 and not refreshed and claude_bin:
             if _refresh_cc_oauth_token(claude_bin, timeout_sec=refresh_timeout):
                 tok, _ = _read_cc_oauth_credentials(creds_path)
                 if tok:
                     try:
                         payload = _fetch(tok)
+                    except urllib.error.HTTPError as retry_exc:
+                        retry_exc.close()
+                        return None
                     except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
                         return None
                 else:
